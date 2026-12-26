@@ -1,0 +1,92 @@
+name: Build iOS (unsigned)
+on:
+  workflow_dispatch:
+permissions: {}
+concurrency:
+  group: ios-device-build
+  cancel-in-progress: false
+
+jobs:
+  build:
+    if: github.actor == github.repository_owner && github.ref == 'refs/heads/main'
+    runs-on: macos-26
+    timeout-minutes: 25
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Fetch verified Godot 4.8 and iOS templates
+        run: |
+          set -euo pipefail
+          case "$(uname -m)" in
+            arm64) hash=dfeed8673bc0795672fd895cec7ec0b0a7fe11185b1bff75cfe9883af6f1868a ;;
+            x86_64) hash=257f25b6b488a922db01ada7bb417284d77b8655cde27bb7f52a2835db39fdde ;;
+            *) exit 1 ;;
+          esac
+          base=https://github.com/godotengine/godot-builds/releases/download/4.8-stable/Godot_v4.8-stable
+          curl -fsSL --retry 3 "${base}_macos.$(uname -m).zip" -o engine.zip
+          curl -fsSL --retry 3 "${base}_export_templates.tpz" -o templates.tpz
+          echo "$hash  engine.zip" | shasum -a 256 -c -
+          echo 'b8469c093e25fab3b78c8e3e12474cd962550116ba363eac7bb83adc9c730c78  templates.tpz' | shasum -a 256 -c -
+          ditto -x -k engine.zip .
+          test -x Godot.app/Contents/MacOS/Godot
+          templates="$HOME/Library/Application Support/Godot/export_templates/4.8.stable"
+          mkdir -p "$templates"
+          unzip -jq templates.tpz templates/ios.zip templates/version.txt -d "$templates"
+          command -v zstd
+          xcodebuild -version
+
+      - name: Download pinned private inputs
+        env:
+          GH_TOKEN: ${{ secrets.PRIVATE_REPO_TOKEN }}
+        run: |
+          set -euo pipefail
+          test "$(gh api repos/GreenVenomTEAM/- --jq '.private')" = true
+          gh api -H 'Accept: application/vnd.github.raw+json' 'repos/GreenVenomTEAM/-/contents/ios/ios_export.py?ref=9a3b2048e630aa07089c34a881acbad4a42e6d86' > ios_export.py
+          echo 'c7b5f3424ebbb92ccf6059074c7c09dffdc888c0d907ecefb20642624cc24d23  ios_export.py' | shasum -a 256 -c -
+          curl -fsSL --retry 3 --proto '=https' --proto-redir '=https' \
+            -H "Authorization: Bearer $GH_TOKEN" -H 'Accept: application/octet-stream' \
+            https://api.github.com/repos/GreenVenomTEAM/-/releases/assets/945265236 -o input.zip
+
+      - name: Prepare offline pack and export Xcode project
+        run: |
+          set -euo pipefail
+          python3 -I ios_export.py
+          echo '0c3c9255d7e542632b368e7d425b070162d24293cbb9f242ca3af9f2d5fd63aa  ready/TNMN.pck' | shasum -a 256 -c -
+          engine="$PWD/Godot.app/Contents/MacOS/Godot"
+          mkdir project
+          "$engine" --headless --path shell --import > import.log 2>&1 || { grep '^ERROR:' import.log | head -15; exit 1; }
+          "$engine" --headless --path shell --export-release iOS "$PWD/project/TNMN.ipa" > export.log 2>&1 || { grep '^ERROR:' export.log | head -15; exit 1; }
+          test -d project/TNMN.xcodeproj
+          test -f project/TNMN.pck
+          cp ready/TNMN.pck project/TNMN.pck
+
+      - name: Build for iPhone and iPad without signing
+        run: |
+          set -euo pipefail
+          xcodebuild -project project/TNMN.xcodeproj -scheme TNMN -configuration Release \
+            -sdk iphoneos -destination 'generic/platform=iOS' -derivedDataPath "$PWD/build" \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" DEVELOPMENT_TEAM="" \
+            ARCHS=arm64 ONLY_ACTIVE_ARCH=NO build > xcode.log 2>&1 || { grep -E 'error:|^ld:|^Undefined symbols|^clang:|^The following build commands' xcode.log | tail -25; exit 1; }
+
+      - name: Validate device app and package IPA
+        run: |
+          set -euo pipefail
+          mkdir Payload
+          ditto build/Build/Products/Release-iphoneos/TNMN.app Payload/TNMN.app
+          app=Payload/TNMN.app
+          cmp ready/TNMN.pck "$app/TNMN.pck"
+          test "$(lipo -archs "$app/TNMN")" = arm64
+          test "$(plutil -extract CFBundleSupportedPlatforms.0 raw "$app/Info.plist")" = iPhoneOS
+          test "$(plutil -extract UIDeviceFamily.0 raw "$app/Info.plist")" = 1
+          test "$(plutil -extract UIDeviceFamily.1 raw "$app/Info.plist")" = 2
+          zip -qry "TNMN-2.1.4-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-unsigned.ipa" Payload
+          unzip -tq TNMN-*.ipa
+
+      - name: Store only in the private release
+        env:
+          GH_TOKEN: ${{ secrets.PRIVATE_REPO_TOKEN }}
+        run: |
+          set -euo pipefail
+          test "$(gh api repos/GreenVenomTEAM/- --jq '.private')" = true
+          gh release upload Exe TNMN-*.ipa -R GreenVenomTEAM/-
