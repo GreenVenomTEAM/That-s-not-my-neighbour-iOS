@@ -15,7 +15,22 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.PRIVATE_REPO_TOKEN }}
         run: |
-          gh api -H 'Accept: application/octet-stream' repos/GreenVenomTEAM/-/releases/assets/945265236 > input.zip 2>/dev/null
+          set -eu
+          check_access() {
+            local code
+            code=$(curl -s --proto '=https' -H "Authorization: Bearer $GH_TOKEN" \
+              -o /dev/null -w '%{http_code}' "https://api.github.com/$2") || exit 1
+            echo "$1 HTTP $code"
+            test "$code" = 200
+          }
+          check_access Authentication user
+          check_access Repository repos/GreenVenomTEAM/-
+          check_access Release repos/GreenVenomTEAM/-/releases/tags/Exe
+          code=$(curl -sL --proto '=https' --proto-redir '=https' --retry 2 \
+            -H "Authorization: Bearer $GH_TOKEN" -H 'Accept: application/octet-stream' \
+            -o input.zip -w '%{http_code}' https://api.github.com/repos/GreenVenomTEAM/-/releases/assets/945265236)
+          echo "Download HTTP $code"
+          test "$code" = 200
           echo '57059f0795b19a9f0f669952f71e3974d6d778ce68737572ef5334b25cd4cc09  input.zip' | sha256sum -c -
       - name: Inspect headers offline
         shell: python
