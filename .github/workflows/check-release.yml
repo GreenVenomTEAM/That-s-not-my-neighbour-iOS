@@ -1,0 +1,47 @@
+name: Check release
+on: workflow_dispatch
+permissions: {}
+jobs:
+  verify:
+    if: github.actor == github.repository_owner && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Check secret
+        env:
+          TOKEN: ${{ secrets.PRIVATE_REPO_TOKEN }}
+        run: test -n "$TOKEN"
+      - name: Verify private download
+        env:
+          GH_TOKEN: ${{ secrets.PRIVATE_REPO_TOKEN }}
+        run: |
+          gh api -H 'Accept: application/octet-stream' repos/GreenVenomTEAM/-/releases/assets/945265236 > input.zip 2>/dev/null
+          echo '57059f0795b19a9f0f669952f71e3974d6d778ce68737572ef5334b25cd4cc09  input.zip' | sha256sum -c -
+      - name: Inspect headers offline
+        shell: python
+        run: |
+          import zipfile, struct, re, json
+          with zipfile.ZipFile("input.zip") as z:
+              files = [f for f in z.infolist() if "__MACOSX/" not in f.filename]
+              report = {"separate_pck": any(f.filename.lower().endswith(".pck") for f in files)}
+              exe = max((f for f in files if f.filename.lower().endswith(".exe")), key=lambda f:f.file_size)
+              if exe.file_size > 800000000:
+                  raise ValueError("Unexpected size")
+              data = z.read(exe)
+          report["exe_bytes"] = len(data)
+          report["versions"] = sorted(set(v.decode() for v in re.findall(rb'\b[34]\.\d{1,2}(?:\.\d{1,2})?\.stable',data)))[:5]
+          report["embedded_header"] = None
+          for m in re.finditer(b"GDPC",data):
+              i = m.start()
+              if i+24 > len(data): break
+              fmt,major,minor,patch,flags = struct.unpack_from("<5I",data,i+4)
+              if 1<=fmt<=4 and major in (3,4) and minor<100:
+                  report["embedded_header"] = dict(offset=i,format=fmt,version=[major,minor,patch],encrypted_directory=bool(flags&1) if fmt>=2 else None)
+                  break
+          with open("report.json","w") as out:
+              json.dump(report,out,indent=2)
+      - name: Save private report
+        env:
+          GH_TOKEN: ${{ secrets.PRIVATE_REPO_TOKEN }}
+        run: |
+          gh api --method PUT repos/GreenVenomTEAM/-/contents/diagnostics/check-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT.json -f message="Save header report [skip ci]" -f content="$(base64 -w0 report.json)" >/dev/null 2>&1
